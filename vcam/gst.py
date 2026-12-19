@@ -263,7 +263,7 @@ class Branch:
 
     def push(self, data):
         try:
-            self.q.put_nowait((time.time(), data))
+            self.q.put_nowait((time.monotonic(), data))
         except queue.Full:  # consumer stuck: drop rather than block the shared reader
             pass
 
@@ -273,7 +273,7 @@ class Branch:
             self.error = error
             while True:  # never block: callers may hold the source manager lock
                 try:
-                    self.q.put_nowait((time.time(), b""))
+                    self.q.put_nowait((time.monotonic(), b""))
                     return
                 except queue.Full:
                     try:
@@ -315,8 +315,8 @@ class GstSource:
         self.proc = None
         self.info = None
         self.alive = True
-        self.idle_since = time.time()
-        self.last_data = time.time()     # last real output of the helper
+        self.idle_since = time.monotonic()
+        self.last_data = time.monotonic()     # last real output of the helper
         self.added_at = 0.0              # last branch added (watchdog grace)
         self.stderr_tail = deque(maxlen=20)
         self.error = None
@@ -332,7 +332,7 @@ class GstSource:
         log.info("%s: starting GStreamer source%s", self.source,
                  " in the user session" if needs_user_session(src) else "")
         self.proc = spawn(["run", src, "--start", f"{self.start_pos:.3f}"], src)
-        self.last_data = time.time()
+        self.last_data = time.monotonic()
         threading.Thread(target=self._reader, args=(self.proc,), daemon=True,
                          name="gst-" + os.path.basename(self.source)).start()
         threading.Thread(target=self._stderr, args=(self.proc,), daemon=True).start()
@@ -361,7 +361,7 @@ class GstSource:
             data = _read_exact(f, n)
             if data is None:
                 break
-            self.last_data = time.time()
+            self.last_data = time.monotonic()
             if bid == 0:
                 self._event(json.loads(data))
                 continue
@@ -369,17 +369,17 @@ class GstSource:
             if b:
                 b.push(data)
         proc.wait()
-        if not self.alive:
-            return
         tail = " | ".join(self.stderr_tail)
-        self.error = self.error or tail or f"exit code {proc.returncode}"
-        log.warning("%s: GStreamer source stopped (%s)", self.source, self.error)
         with self.lock:
+            if not self.alive:
+                return
+            self.alive = False
+            self.error = self.error or tail or f"exit code {proc.returncode}"
             branches = list(self.branches.values())
             self.branches.clear()
+        log.warning("%s: GStreamer source stopped (%s)", self.source, self.error)
         for b in branches:  # StreamSource restarts its encoder (with backoff) -> new process
             b.end(self.error)
-        self.alive = False
 
     def _event(self, ev):
         t = ev.get("type")
@@ -400,13 +400,15 @@ class GstSource:
 
     def add(self, desc, ffmpeg=None, jpeg=None):
         with self.lock:
+            if not self.alive:
+                raise RuntimeError(self.error or "GStreamer source stopped")
             bid = self.next_id
             self.next_id = self.next_id % 65000 + 1
             b = Branch(self, bid)
             b.desc, b.ffmpeg = desc, ffmpeg
             self.branches[bid] = b
             # an idle source sends nothing: give a new branch time before calling the source frozen
-            self.added_at = time.time()
+            self.added_at = time.monotonic()
             self._send({"op": "add", "id": bid, "desc": desc, "ffmpeg": ffmpeg, "jpeg": jpeg})
             return b
 
@@ -415,7 +417,7 @@ class GstSource:
             if self.branches.pop(b.id, None) is not None:
                 self._send({"op": "remove", "id": b.id})
             if not self.branches:
-                self.idle_since = time.time()
+                self.idle_since = time.monotonic()
         b.end()
 
     def branch_count(self):

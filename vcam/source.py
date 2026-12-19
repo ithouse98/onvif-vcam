@@ -181,20 +181,21 @@ class StreamSource:
         self.lock = threading.Lock()
         self.stop_evt = threading.Event()
         self.last_ts = 0
-        self.last_wall = time.time()
-        self.idle_since = time.time()
+        self.last_frame_at = time.monotonic()
+        self.last_recovery = self.last_frame_at
+        self.idle_since = time.monotonic()
         self.frames = 0
         self.bytes = 0
-        self.started = time.time()
+        self.started = time.monotonic()
         self.proc = None
         self.stderr_tail = deque(maxlen=20)
         # RTP clock is continuous across encoder restarts / file loops
         self._ts_acc = float(int.from_bytes(os.urandom(2), "big") * 90)
-        self._t_next = time.time()
+        self._t_next = time.monotonic()
         self.live = camera.source.startswith(LIVE_PREFIXES)
-        self._anchor = None     # (wall, rtp) of the first live frame
+        self._anchor = None     # (monotonic time, RTP timestamp) of the first live frame
         self._prev_ts = self._ts_acc - 1
-        self._arrival = time.time()   # when the data of the frame being emitted arrived
+        self._arrival = time.monotonic()   # when the data of the frame being emitted arrived
         if vec.mode == "copy" and camera.info.has_bframes:
             log.warning("%s/%s: source has B-frames; 'copy' mode sends them in decode order "
                         "(timestamps may be non-monotonic). Real cameras never use B-frames - "
@@ -212,7 +213,7 @@ class StreamSource:
         with self.lock:
             self.consumers.discard(consumer)
             if not self.consumers:
-                self.idle_since = time.time()
+                self.idle_since = time.monotonic()
 
     @property
     def consumer_count(self):
@@ -220,8 +221,8 @@ class StreamSource:
             return len(self.consumers)
 
     def ts_at(self, now=None):
-        now = time.time() if now is None else now
-        return int(self.last_ts + (now - self.last_wall) * 90000) & 0xFFFFFFFF
+        now = time.monotonic() if now is None else now
+        return int(self.last_ts + (now - self.last_frame_at) * 90000) & 0xFFFFFFFF
 
     def stop(self, reason="stopped"):
         self.stop_evt.set()
@@ -276,14 +277,14 @@ class StreamSource:
     def _run(self):
         backoff = 1.0
         while not self.stop_evt.is_set():
-            t_start = time.time()
+            t_start = time.monotonic()
             try:
                 self._run_once()
             except Exception as exc:  # keep the device alive whatever happens
                 log.exception("%s/%s source error: %s", *self.key, exc)
             if self.stop_evt.is_set():
                 break
-            if time.time() - t_start > 10:
+            if time.monotonic() - t_start > 10:
                 backoff = 1.0
             tail = " | ".join(self.stderr_tail)
             log.warning("%s/%s encoder exited%s; restarting in %.0fs", *self.key,
@@ -304,7 +305,7 @@ class StreamSource:
         if self.use_gst:
             return self._run_gst()
         dur = self.camera.info.duration
-        pos = (time.time() - self.manager.epoch) % dur if dur > 1 else 0.0
+        pos = (time.monotonic() - self.manager.epoch) % dur if dur > 1 else 0.0
         cmd = ffmpeg_cmd(self.camera.source, self.vec, self.manager.preset, self.manager.threads,
                          self.manager.loop, pos)
         log.info("%s/%s starting encoder: %s", *self.key, " ".join(cmd))
@@ -344,8 +345,9 @@ class StreamSource:
     # pacing --------------------------------------------------------------
     def _pace_and_emit(self, payloads, key):
         frame_dur = 1.0 / self.fps if self.fps > 0 else 0.04
-        now = time.time()
-        if self.frames == 0 or now - self._t_next > 1.0:  # first frame or fell behind (stall)
+        now = time.monotonic()
+        stalled = self.frames > 0 and now - self._t_next > 1.0
+        if self.frames == 0 or stalled:
             self._t_next = now
         elif self.live:
             # live: pacing only smooths jitter. A burst (network / CPU hiccup) is sent at once
@@ -361,20 +363,23 @@ class StreamSource:
             time.sleep(delay)  # high-resolution on Windows (3.11+), unlike Event.wait
             if self.stop_evt.is_set():
                 return
-        wall = time.time()
+        frame_at = time.monotonic()
         self._t_next += frame_dur
         if self.live:
             # RTP time = send time: smooth while paced, compressed in a catch-up burst (players
             # catch up too), right for a source slower than the profile's frame rate
             if self._anchor is None:
-                self._anchor = (wall, self._ts_acc)
-            self._ts_acc = max(self._anchor[1] + (wall - self._anchor[0]) * 90000.0,
+                self._anchor = (frame_at, self._ts_acc)
+            self._ts_acc = max(self._anchor[1] + (frame_at - self._anchor[0]) * 90000.0,
                                self._prev_ts + 90)   # >= 1 ms apart (ms-based recorders)
+        elif stalled:
+            # Keep resumed file frames in step with the RTP clock advertised during the stall.
+            self._ts_acc = max(self._ts_acc, self._prev_ts + (frame_at - self.last_frame_at) * 90000.0)
         ts = int(self._ts_acc) & 0xFFFFFFFF
         self._prev_ts = self._ts_acc
         self._ts_acc += 90000.0 * frame_dur
-        frame = Frame(ts, payloads, key, wall)
-        self.last_ts, self.last_wall = ts, wall
+        frame = Frame(ts, payloads, key, frame_at)
+        self.last_ts, self.last_frame_at = ts, frame_at
         self.frames += 1
         self.bytes += frame.size
         with self.lock:
@@ -394,7 +399,7 @@ class StreamSource:
                     return data
             return b""
         data = proc.stdout.read(65536)
-        self._arrival = time.time()
+        self._arrival = time.monotonic()
         return data
 
     # H.264 / H.265 -----------------------------------------------------------
@@ -498,7 +503,7 @@ class SourceManager:
         self.idle_timeout = float(cfg.get("encoder_idle_timeout", 15))
         self.loop = bool(cfg.get("loop", True))
         self.engine = cfg.get("_engine") or cfg.get("engine", "gstreamer")
-        self.epoch = time.time()  # the shared 'live' timeline of every camera
+        self.epoch = time.monotonic()  # the shared 'live' timeline of every camera
         self.sources = {}
         self.gst = {}  # source -> gst.GstSource (shared by its encoders and snapshots)
         self.lock = threading.Lock()
@@ -517,7 +522,7 @@ class SourceManager:
             if src is None:
                 src = StreamSource(self, camera, vec)
                 self.sources[key] = src
-            src.idle_since = time.time()
+            src.idle_since = time.monotonic()
             return src
 
     def gst_source(self, camera):
@@ -525,11 +530,11 @@ class SourceManager:
             g = self.gst.get(camera.source)
             if g is None or not g.alive:
                 dur = camera.info.duration
-                pos = (time.time() - self.epoch) % dur if dur > 1 else 0.0
+                pos = (time.monotonic() - self.epoch) % dur if dur > 1 else 0.0
                 main = next(iter(camera.vecs.values()), None)   # agents encode like the main stream
                 g = self.gst[camera.source] = gst.GstSource(self, camera.source, pos,
                                                             cbr=bool(main and main.cbr))
-            g.idle_since = time.time()
+            g.idle_since = time.monotonic()
             return g
 
     def stats(self):
@@ -543,19 +548,19 @@ class SourceManager:
 
     def _reaper(self):
         while not self.stop_evt.wait(2):
-            now = time.time()
+            now = time.monotonic()
             with self.lock:
                 for key, src in list(self.sources.items()):
                     if src.consumer_count == 0 and now - src.idle_since > self.idle_timeout:
                         log.info("%s/%s idle, stopping encoder", *src.key)
                         self.sources.pop(key).stop("idle")
                     elif (src.consumer_count and src.ready.is_set() and
-                          now - src.last_wall > max(10.0, 5.0 / max(src.fps, 0.001))):
+                          now - max(src.last_frame_at, src.last_recovery) > max(10.0, 5.0 / max(src.fps, 0.001))):
                         # watchdog: a frozen ffmpeg (stalled RTSP relay, disk hiccup) is killed;
                         # _run() restarts it and viewers resync on the next key frame
                         log.warning("%s/%s no frames for %.0fs, restarting encoder", *src.key,
-                                    now - src.last_wall)
-                        src.last_wall = now
+                                    now - src.last_frame_at)
+                        src.last_recovery = now
                         p = src.proc
                         if p and p.poll() is None:
                             p.kill()
@@ -601,7 +606,7 @@ _snap_lock = threading.Lock()
 def snapshot(camera, vec, manager):
     """JPEG still of what the camera is 'seeing' right now (position in the looping file)."""
     key = (camera.source, vec.width if vec else 0, vec.height if vec else 0)
-    now = time.time()
+    now = time.monotonic()
     with _snap_lock:
         hit = _snap_cache.get(key)
         if hit and now - hit[0] < 1.0:
@@ -633,9 +638,9 @@ def _gst_snapshot(manager, camera, w, h):
     # from the shared source process: same frame the streams show, webcam opened only once
     src = manager.gst_source(camera)
     branch = src.add(gst.snapshot_desc(w, h))
-    deadline = time.time() + 15
+    deadline = time.monotonic() + 15
     try:
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             data = branch.read(0.5)
             if data == b"":
                 raise RuntimeError(branch.error or src.error or "source ended")

@@ -174,7 +174,7 @@ def main(argv=None):
         print(json.dumps(cfg, indent=2))
         return 0
 
-    panel = f"http://127.0.0.1:{cfg.get('ui_port')}/"
+    panel = panel_url(cfg)
     if args.stop:
         return 0 if panel_call(cfg, "/api/shutdown") else 1
     if cfg.get("ui_port") and panel_call(cfg, None):
@@ -262,24 +262,40 @@ def main(argv=None):
     return 0
 
 
-def panel_call(cfg, path):
+def panel_url(cfg):
+    port = cfg.get("ui_port", 8000)
+    if not port:
+        return None
+    bind = cfg.get("bind")
+    host = bind if bind and bind != "0.0.0.0" else "127.0.0.1"
+    return f"http://{host}:{port}/"
+
+
+def panel_call(cfg, path, timeout=3):
     """path=None: is a vcam panel answering? Otherwise POST path with the admin credentials."""
     import base64
     import urllib.error
     import urllib.request
-    port = cfg.get("ui_port")
-    if not port:
+    panel = panel_url(cfg)
+    if panel is None:
         return False
-    users = cfg.get("users") or [{"username": "admin", "password": "admin"}]
-    tok = base64.b64encode(f"{users[0]['username']}:{users[0]['password']}".encode()).decode()
-    req = urllib.request.Request(f"http://127.0.0.1:{port}{path or '/api/state'}",
+    headers = {}
+    if path:
+        users = cfg.get("users") or [{"username": "admin", "password": "admin"}]
+        admin = next((u for u in users if u.get("level", "Administrator") == "Administrator"), None)
+        if admin:
+            token = base64.b64encode(f"{admin['username']}:{admin['password']}".encode()).decode()
+            headers["Authorization"] = "Basic " + token
+    req = urllib.request.Request(panel + (path or "/api/state").lstrip("/"),
                                  data=b"" if path else None, method="POST" if path else "GET",
-                                 headers={"Authorization": "Basic " + tok})
+                                 headers=headers)
     try:
-        urllib.request.urlopen(req, timeout=3).read()
-        return True
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            return response.headers.get("Server", "").startswith("ONVIF-VCam-Panel/")
     except urllib.error.HTTPError as e:
-        return e.code == 401 and path is None  # someone answers on the port, credentials aside
+        with e:
+            return (e.code == 401 and path is None and
+                    e.headers.get("Server", "").startswith("ONVIF-VCam-Panel/"))
     except OSError:
         return False
 

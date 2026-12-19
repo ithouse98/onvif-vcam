@@ -301,20 +301,26 @@ def stop(which):
     if status(which) in ("running", "starting"):
         try:
             win32serviceutil.StopService(SERVICES[which][0])
-        except Exception:  # noqa - already stopping
-            pass
+        except win32service.error as exc:
+            if exc.winerror == 1062:  # ERROR_SERVICE_NOT_ACTIVE
+                return
+            if status(which) not in ("stopping", "stopped"):
+                raise
         for _ in range(30):
             if status(which) == "stopped":
                 break
             time.sleep(1)
 
 
+def tray_command():
+    return f'"{python_exe(True)}" "{os.path.join(APP, "vcam", "tray.py")}" --autostart'
+
+
 def set_tray_autostart(on):
     import winreg
     with winreg.CreateKey(winreg.HKEY_LOCAL_MACHINE, TRAY_RUN_KEY) as k:
         if on:
-            winreg.SetValueEx(k, TRAY_VALUE, 0, winreg.REG_SZ,
-                              f'"{python_exe(True)}" "{os.path.join(APP, "vcam", "tray.py")}"')
+            winreg.SetValueEx(k, TRAY_VALUE, 0, winreg.REG_SZ, tray_command())
         else:
             try:
                 winreg.DeleteValue(k, TRAY_VALUE)

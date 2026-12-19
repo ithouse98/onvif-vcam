@@ -8,11 +8,11 @@ background with START.bat. Double-click opens the control panel.
 
 import json
 import os
-import socket
 import subprocess
 import sys
 import threading
 import time
+import winreg
 
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -29,27 +29,49 @@ from vcam.winservice import ROOT, APP  # noqa: E402
 ASSETS = os.path.join(APP, "vcam", "web", "assets")
 WM_TRAY = win32con.WM_USER + 20
 (ID_PANEL, ID_START, ID_STOP, ID_RESTART, ID_AG_START, ID_AG_STOP, ID_LOG, ID_AGLOG, ID_FOLDER,
- ID_INSTALL, ID_EXIT) = range(1023, 1034)
+ ID_INSTALL, ID_EXIT, ID_AUTOSTART) = range(1023, 1035)
+TRAY_PREFS = r"Software\ONVIF-VCam"
 
 
 def config():
     try:
-        with open(os.path.join(ROOT, "config.json"), encoding="utf-8") as fh:
+        with open(os.path.join(ROOT, "config.json"), encoding="utf-8-sig") as fh:
             return json.load(fh)
     except (OSError, ValueError):
         return {}
 
 
-def panel_port():
-    return int(config().get("ui_port") or 8000)
-
-
-def panel_up():
+def registry_value(hive, key, name):
     try:
-        with socket.create_connection(("127.0.0.1", panel_port()), timeout=0.5):
-            return True
-    except OSError:
-        return False
+        with winreg.OpenKey(hive, key) as handle:
+            return winreg.QueryValueEx(handle, name)[0]
+    except FileNotFoundError:
+        return None
+
+
+def registered_at_logon(hive):
+    expected = winservice.tray_command()
+    return registry_value(hive, winservice.TRAY_RUN_KEY, winservice.TRAY_VALUE) in (
+        expected, expected.removesuffix(" --autostart"))
+
+
+def autostart_enabled():
+    return (registry_value(winreg.HKEY_CURRENT_USER, TRAY_PREFS, "TrayAutostart") != 0
+            and (registered_at_logon(winreg.HKEY_CURRENT_USER)
+                 or registered_at_logon(winreg.HKEY_LOCAL_MACHINE)))
+
+
+def set_autostart(enabled):
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, winservice.TRAY_RUN_KEY) as key:
+        if enabled and not registered_at_logon(winreg.HKEY_LOCAL_MACHINE):
+            winreg.SetValueEx(key, winservice.TRAY_VALUE, 0, winreg.REG_SZ, winservice.tray_command())
+        else:
+            try:
+                winreg.DeleteValue(key, winservice.TRAY_VALUE)
+            except FileNotFoundError:
+                pass
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, TRAY_PREFS) as key:
+        winreg.SetValueEx(key, "TrayAutostart", 0, winreg.REG_DWORD, int(enabled))
 
 
 class Tray:
@@ -57,6 +79,7 @@ class Tray:
         self.svc = "not installed"
         self.agent = "not installed"
         self.up = False
+        self.command_lock = threading.Lock()
         msg_restart = win32gui.RegisterWindowMessage("TaskbarCreated")
         wc = win32gui.WNDCLASS()
         self.hinst = wc.hInstance = win32api.GetModuleHandle(None)
@@ -86,8 +109,9 @@ class Tray:
     def refresh(self):
         self.svc = winservice.status("vcam")
         self.agent = winservice.status("agent")
-        self.up = panel_up()
-        icon = self.icon_on if self.up else self.icon_off
+        from vcam.__main__ import panel_call
+        self.up = panel_call(config(), None, timeout=0.5)
+        icon = self.icon_on if self.up or self.svc == "running" else self.icon_off
         data = (self.hwnd, 0, win32gui.NIF_ICON | win32gui.NIF_MESSAGE | win32gui.NIF_TIP, WM_TRAY,
                 icon, self.tip())
         try:
@@ -129,7 +153,7 @@ class Tray:
     def on_notify(self, hwnd, msg, wparam, lparam):
         if lparam == win32con.WM_LBUTTONDBLCLK:
             self.open_panel()
-        elif lparam in (win32con.WM_RBUTTONUP, win32con.WM_LBUTTONUP):
+        elif lparam == win32con.WM_RBUTTONUP:
             self.menu()
         return 1
 
@@ -160,16 +184,24 @@ class Tray:
         add(ID_LOG, "باز کردن لاگ")
         add(ID_FOLDER, "باز کردن پوشه برنامه")
         sep()
-        add(ID_EXIT, "بستن آیکون (برنامه اجرا می‌ماند)")
+        flags = win32con.MF_CHECKED if autostart_enabled() else win32con.MF_UNCHECKED
+        win32gui.AppendMenu(m, win32con.MF_STRING | flags, ID_AUTOSTART, "اجرای آیکون هنگام ورود به ویندوز")
+        add(ID_EXIT, "بستن آیکون")
         win32gui.SetMenuDefaultItem(m, ID_PANEL, 0)
         pos = win32gui.GetCursorPos()
         win32gui.SetForegroundWindow(self.hwnd)
-        win32gui.TrackPopupMenu(m, win32con.TPM_LEFTALIGN, pos[0], pos[1], 0, self.hwnd, None)
+        try:
+            win32gui.TrackPopupMenu(m, win32con.TPM_LEFTALIGN, pos[0], pos[1], 0, self.hwnd, None)
+        finally:
+            win32gui.DestroyMenu(m)
         win32gui.PostMessage(self.hwnd, win32con.WM_NULL, 0, 0)
 
     def on_command(self, hwnd, msg, wparam, lparam):
         cmd = win32api.LOWORD(wparam)
-        threading.Thread(target=self.run_command, args=(cmd,), daemon=True).start()
+        if cmd == ID_EXIT:
+            win32gui.DestroyWindow(self.hwnd)
+        elif self.command_lock.acquire(blocking=False):
+            threading.Thread(target=self.run_command, args=(cmd,), daemon=True).start()
         return 0
 
     def run_command(self, cmd):
@@ -179,6 +211,8 @@ class Tray:
             elif cmd == ID_START:
                 if self.svc != "not installed":
                     winservice.start("vcam")
+                    if winservice.status("vcam") != "running":
+                        raise RuntimeError("سرویس به وضعیت اجرا نرسید")
                     self.balloon("سرویس شروع شد")
                 else:
                     subprocess.Popen(["cmd", "/c", os.path.join(ROOT, "START.bat"), "silent"],
@@ -186,13 +220,20 @@ class Tray:
             elif cmd == ID_STOP:
                 if self.svc != "not installed":
                     winservice.stop("vcam")
+                    if winservice.status("vcam") != "stopped":
+                        raise RuntimeError("سرویس متوقف نشد")
                     self.balloon("سرویس متوقف شد")
                 else:
                     from vcam.__main__ import panel_call
-                    panel_call(config(), "/api/shutdown")
+                    if not panel_call(config(), "/api/shutdown"):
+                        raise RuntimeError("درخواست توقف به پنل نرسید")
             elif cmd == ID_RESTART:
                 winservice.stop("vcam")
+                if winservice.status("vcam") != "stopped":
+                    raise RuntimeError("سرویس متوقف نشد")
                 winservice.start("vcam")
+                if winservice.status("vcam") != "running":
+                    raise RuntimeError("سرویس دوباره اجرا نشد")
                 self.balloon("سرویس دوباره راه‌اندازی شد")
             elif cmd == ID_AG_START:
                 winservice.start("agent")
@@ -206,18 +247,24 @@ class Tray:
                 os.startfile(ROOT)
             elif cmd == ID_INSTALL:
                 win32api.ShellExecute(0, "runas", os.path.join(ROOT, "SERVICE-INSTALL.bat"), None, ROOT, 1)
-            elif cmd == ID_EXIT:
-                win32gui.DestroyWindow(self.hwnd)
-                return
+            elif cmd == ID_AUTOSTART:
+                set_autostart(not autostart_enabled())
         except Exception as exc:  # noqa - e.g. access denied
             self.balloon(f"خطا: {exc}")
+        finally:
+            self.command_lock.release()
         self.refresh()
 
     def open_panel(self):
-        os.startfile(f"http://127.0.0.1:{panel_port()}/")
+        from vcam.__main__ import panel_url
+        url = panel_url(config())
+        if url and self.up:
+            os.startfile(url)
 
 
 def main():
+    if "--manual" not in sys.argv and not autostart_enabled():
+        return 0
     mutex = win32event.CreateMutex(None, False, "Local\\ONVIF-VCam-Tray")
     if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
         return 0

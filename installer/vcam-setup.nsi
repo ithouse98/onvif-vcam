@@ -233,6 +233,14 @@ Section "-Core"   ; program files, shared by every component
   SetOutPath "$INSTDIR"
   File /r "${SRC}\runtime"
   File /r "${SRC}\app"
+  !if /FileExists "${SRC}\sip-engine\baresip.exe"
+    File /r "${SRC}\sip-engine"
+  !endif
+  !if /FileExists "${SRC}\docs\SIP-Sipelia.fa.md"
+    SetOutPath "$INSTDIR\docs"
+    File "${SRC}\docs\SIP-Sipelia.fa.md"
+    SetOutPath "$INSTDIR"
+  !endif
   File "${SRC}\_env.cmd"
   File "${SRC}\README-EN.md"
   File "${SRC}\README-FA.txt"
@@ -274,6 +282,7 @@ Section "$(SecCore)" SecServer
     !insertmacro FwRule "pythonw.exe"
   ${EndIf}
   CreateShortcut "$SMPROGRAMS\${APP}\$(ShPanel).lnk" "$INSTDIR\PANEL.url" "" "$INSTDIR\vcam.ico"
+  CreateShortcut "$SMPROGRAMS\${APP}\$(ShTray).lnk" "$INSTDIR\runtime\pythonw.exe" '"$INSTDIR\app\vcam\tray.py" --manual' "$INSTDIR\vcam.ico"
   CreateShortcut "$SMPROGRAMS\${APP}\$(ShVideos).lnk" "$INSTDIR\videos"
   CreateShortcut "$SMPROGRAMS\${APP}\$(ShLog).lnk" "$INSTDIR\vcam.log"
   CreateShortcut "$DESKTOP\$(ShPanel).lnk" "$INSTDIR\PANEL.url" "" "$INSTDIR\vcam.ico"
@@ -304,9 +313,8 @@ Section "$(SecService)" SecService
     MessageBox MB_ICONEXCLAMATION "$(SvcFail)" /SD IDOK
     SetErrorLevel 2
   ${Else}
-    Exec '"$INSTDIR\runtime\pythonw.exe" "$INSTDIR\app\vcam\tray.py"'
+    Exec '"$INSTDIR\runtime\pythonw.exe" "$INSTDIR\app\vcam\tray.py" --manual'
   ${EndIf}
-  CreateShortcut "$SMPROGRAMS\${APP}\$(ShTray).lnk" "$INSTDIR\runtime\pythonw.exe" '"$INSTDIR\app\vcam\tray.py"' "$INSTDIR\vcam.ico"
   StrCpy $FinMsg "$(FinText)"
 SectionEnd
 SectionGroupEnd

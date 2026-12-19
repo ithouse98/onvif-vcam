@@ -7,7 +7,7 @@
 Virtual ONVIF Profile S / T camera with WS-Discovery, RTSP streaming, events and a web control panel. Fully offline and portable.</p>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-1.5.0-0f6fb3">
+  <img alt="version" src="https://img.shields.io/badge/version-1.5.1-0f6fb3">
   <img alt="ONVIF" src="https://img.shields.io/badge/ONVIF-Profile%20S%20%2F%20T-38bdf8">
   <img alt="platform" src="https://img.shields.io/badge/Windows%20x64-portable%20%26%20offline-2fbf71">
   <img alt="GStreamer" src="https://img.shields.io/badge/engine-GStreamer-e8202a">
@@ -340,9 +340,10 @@ start, restart on failure) and a tray icon for every user:
 
 * The service runs the cameras, RTSP server and panel from boot, without anyone logged in.
 * Screen and webcam cameras are captured in the logged-in user's session, as remote-support tools do.
-* The tray icon is coloured while VCam runs and grey when stopped. Its menu: open panel ·
-  start / stop / restart service · agent start / stop · log · program folder. Interactive users
-  may start and stop the service without elevation.
+* Right-click the tray icon to start, stop, or restart the service. Double-click to open the
+  panel. The icon is coloured while VCam runs and grey when stopped.
+* Use the checked **Start tray at Windows sign-in** item to control the icon for your account.
+  The service has its own startup setting. In portable mode, `START.bat` and `TRAY.bat` open the icon.
 * `START.bat` / `STOP.bat` keep working; they start / stop the service once it is installed.
 * `SERVICE-UNINSTALL.bat` removes the service and the tray autostart; settings and videos stay.
 

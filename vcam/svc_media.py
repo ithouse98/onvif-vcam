@@ -172,8 +172,8 @@ class _MediaBase:
             prof = "Main"
         if enc == "H265":
             prof = "Main"
-        old_key = vec.stream_key()
         with cam.lock:
+            old_key = vec.stream_key()
             if vec.mode == "copy" and (enc, w, h, round(fps, 2)) != \
                     (vec.encoding, vec.width, vec.height, round(vec.fps, 2)):
                 vec.mode = "transcode"
@@ -183,8 +183,9 @@ class _MediaBase:
             parse_multicast(mc_node, vec.multicast)
             if session_timeout:
                 vec.session_timeout = max(5, int(session_timeout))
+            encoder_changed = vec.stream_key() != old_key
             cam.save()
-        if vec.stream_key() != old_key:
+        if encoder_changed:
             log.info("%s: %s changed %s -> %s (encoder restarts, viewers reconnect)", cam.id,
                      vec.token, old_key, vec.stream_key())
             self.app.rtsp.drop_vec(cam, vec.token)
@@ -430,6 +431,8 @@ class MediaService(_MediaBase):
         with c.lock:
             p = self.profile(c, text(req, "ProfileToken"))
             v = self.vec(c, text(req, "ConfigurationToken"))
+            if p.vec == v.token:
+                return "<trt:AddVideoEncoderConfigurationResponse/>"
             p.vec = v.token
             c.save()
         self.app.rtsp.drop_profile(c, p.token)
@@ -442,6 +445,8 @@ class MediaService(_MediaBase):
             if p.fixed:
                 raise SoapFault("Sender", "ter:InvalidArgVal", "ter:ConfigurationConflict",
                                 "Cannot remove configuration from a fixed profile")
+            if p.vec is None:
+                return "<trt:RemoveVideoEncoderConfigurationResponse/>"
             p.vec = None
             c.save()
         self.app.rtsp.drop_profile(c, p.token)
@@ -675,17 +680,21 @@ class Media2Service(_MediaBase):
         c = ctx.camera
         with c.lock:
             p = self.profile(c, text(req, "ProfileToken"))
+            video = (p.vsc, p.vec)
             if text(req, "Name"):
                 p.name = text(req, "Name")
             self._apply_confs(c, p, children(req, "Configuration"))
+            video_changed = (p.vsc, p.vec) != video
             c.save()
-        self.app.rtsp.drop_profile(c, p.token)
+        if video_changed:
+            self.app.rtsp.drop_profile(c, p.token)
         return "<tr2:AddConfigurationResponse/>"
 
     def RemoveConfiguration(self, ctx, req):
         c = ctx.camera
         with c.lock:
             p = self.profile(c, text(req, "ProfileToken"))
+            video = (p.vsc, p.vec)
             for cf in children(req, "Configuration"):
                 typ = text(cf, "Type")
                 if p.fixed and typ in ("VideoSource", "VideoEncoder", "All"):
@@ -697,8 +706,10 @@ class Media2Service(_MediaBase):
                     p.vec = None
                 if typ in ("Metadata", "All"):
                     p.mdc = None
+            video_changed = (p.vsc, p.vec) != video
             c.save()
-        self.app.rtsp.drop_profile(c, p.token)
+        if video_changed:
+            self.app.rtsp.drop_profile(c, p.token)
         return "<tr2:RemoveConfigurationResponse/>"
 
     def _filter(self, c, req, kind):

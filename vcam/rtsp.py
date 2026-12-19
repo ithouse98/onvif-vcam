@@ -11,6 +11,7 @@ Auth (Core 5.9.1):   RTSP digest at RTSP level; never on the HTTP level of a tun
 
 import base64
 import datetime as dt
+import errno
 import logging
 import os
 import secrets
@@ -70,6 +71,12 @@ class SockWriter:
 
 
 SEND_TIMEOUT = 15.0
+UDP_RETRYABLE = {errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS, errno.ECONNREFUSED,
+                 errno.ECONNRESET, 10035, 10054, 10055, 10061}
+
+
+def is_rtcp(packet):
+    return len(packet) >= 8 and packet[0] >> 6 == 2 and 200 <= packet[1] <= 207
 
 
 def prepare_stream_socket(sock):
@@ -151,13 +158,15 @@ class RtpSender:
         self.octets = 0
         self.stopped = False
         self.playing = False
-        self.last_rr = time.time()
+        self.last_rr = time.monotonic()
         self.max_queue = max(20, int(source.fps * 2))   # slow client: >2 s behind -> resync on a key frame
         self.thread = None
 
     # consumer interface ----------------------------------------------------
     def on_frame(self, frame):
         with self.cond:
+            if not self.playing or self.stopped:
+                return
             if len(self.queue) >= self.max_queue:
                 self.queue.clear()          # client too slow: resync on next key frame
                 self.waiting_key = True
@@ -178,10 +187,11 @@ class RtpSender:
         return (self.ts_offset + self.source.ts_at()) & 0xFFFFFFFF
 
     def start(self):
-        if self.playing:
-            return
-        self.playing = True
-        self.waiting_key = True
+        with self.cond:
+            if self.playing or self.stopped:
+                return
+            self.playing = True
+            self.waiting_key = True
         self.source.subscribe(self)
         if self.thread is None:
             self.thread = threading.Thread(target=self._run, daemon=True,
@@ -192,10 +202,10 @@ class RtpSender:
             self._rr_thread.start()
 
     def pause(self):
-        self.playing = False
-        self.source.unsubscribe(self)
         with self.cond:
+            self.playing = False
             self.queue.clear()
+        self.source.unsubscribe(self)
 
     def stop(self):
         if self.stopped:
@@ -215,16 +225,28 @@ class RtpSender:
                     s.close()
                 except OSError:
                     pass
+        if self.mcast:
+            self.mcast[0].close()
 
     # wire ---------------------------------------------------------------------
     def _send_rtcp(self, pkt):
         if self.mode == "tcp":
             self.writer.send(b"$" + bytes((self.channels[1],)) + struct.pack(">H", len(pkt)) + pkt)
         elif self.mode == "udp":
-            self.udp[2].sendto(pkt, (self.dest[0], self.dest[2]))
+            self._send_datagram(self.udp[2], pkt, (self.dest[0], self.dest[2]))
         else:
             sock, group, port = self.mcast
-            sock.sendto(pkt, (group, port + 1))
+            self._send_datagram(sock, pkt, (group, port + 1))
+
+    @staticmethod
+    def _send_datagram(sock, packet, address):
+        try:
+            sock.sendto(packet, address)
+            return True
+        except OSError as exc:
+            if exc.errno not in UDP_RETRYABLE and getattr(exc, "winerror", None) not in UDP_RETRYABLE:
+                raise
+            return False
 
     def _sr(self):
         ts = self.rtptime_now()
@@ -234,19 +256,20 @@ class RtpSender:
         last_sr = 0.0
         while not self.stopped:
             with self.cond:
-                if not self.queue:
+                if not self.queue and not self.stopped:
                     self.cond.wait(1.0)
-                frames = list(self.queue)
-                self.queue.clear()
+                frame = self.queue.popleft() if self.queue else None
+                if self.stopped:
+                    return
+                if frame is not None and (not self.playing or self.waiting_key and not frame.key):
+                    frame = None
+                if frame is not None:
+                    self.waiting_key = False
             try:
-                for f in frames:
-                    if self.waiting_key:
-                        if not f.key:
-                            continue
-                        self.waiting_key = False
-                    self._send_frame(f)
-                now = time.time()
-                if self.packets and now - last_sr >= 5.0 and self.playing:
+                if frame is not None:
+                    self._send_frame(frame)
+                now = time.monotonic()
+                if self.packets and (last_sr == 0.0 or now - last_sr >= 5.0) and self.playing:
                     self._sr()
                     last_sr = now
             except (OSError, ConnectionError) as exc:
@@ -274,14 +297,15 @@ class RtpSender:
             for i, p in enumerate(f.payloads):
                 pkt = rtp.rtp_header(self.pt, i == n - 1, self.seq, ts, self.ssrc) + p
                 self.seq = (self.seq + 1) & 0xFFFF
-                try:
-                    sock.sendto(pkt, addr)
-                except BlockingIOError:
-                    pass
+                if self._send_datagram(sock, pkt, addr):
+                    self.packets += 1
+                    self.octets += len(p)
+                else:
+                    with self.cond:
+                        self.waiting_key = True
+            return
         self.packets += n
         self.octets += f.size
-        if self.packets == n:
-            self._sr()
 
     def _udp_rx(self):
         """Receive on both server ports. RTCP RR = session keep-alive (5.2.2.2). Packets from the
@@ -301,8 +325,8 @@ class RtpSender:
                 if addr[0] != self.dest[0]:
                     continue  # only the client itself may move its own stream
                 i = socks[s]
-                if i == 2 and len(data) >= 8 and 200 <= data[1] <= 204:
-                    self.last_rr = time.time()
+                if i == 2 and is_rtcp(data):
+                    self.last_rr = time.monotonic()
                 if self.dest[i] != addr[1]:
                     log.info("udp ssrc=%08X: client %s %s port %d -> %d (NAT latching)", self.ssrc,
                              addr[0], "RTP" if i == 1 else "RTCP", self.dest[i], addr[1])
@@ -323,15 +347,15 @@ class Session:
         self.group = None
         self.transport = None
         self.state = "INIT"
-        self.last = time.time()
-        self.created = time.time()
+        self.last = time.monotonic()
+        self.created = self.last
         self.peer = conn.peer if conn else None
         self.user = None
         self.agent = "-"
         self.ended = False
 
     def touch(self):
-        self.last = time.time()
+        self.last = time.monotonic()
 
     def end(self, reason="teardown", close_conn=False):
         if self.ended:
@@ -342,10 +366,12 @@ class Session:
         if self.group:
             self.group.release(self)
         self.server.remove_session(self)
+        if self.conn:
+            self.conn.sessions.pop(self.id, None)
         pk = self.sender.packets if self.sender else 0
         log.info("session %s %s/%s %s closed (%s) after %ds, %d RTP packets sent, client %s [%s]",
                  self.id, self.cam.id, self.profile, self.transport, reason,
-                 time.time() - self.created, pk, self.peer[0] if self.peer else "?", self.agent)
+                 time.monotonic() - self.created, pk, self.peer[0] if self.peer else "?", self.agent)
         if close_conn and self.conn and self.transport == "tcp":
             self.conn.close()
 
@@ -496,9 +522,10 @@ class RtspConnection:
     def feed(self, data):
         for kind, a, b in self.parser.feed(data):
             if kind == "data":
-                if a % 2 == 1:  # RTCP RR from client over interleaved channel = keep-alive
-                    for s in self.sessions.values():
-                        s.touch()
+                if is_rtcp(b):
+                    for s in self.sessions.copy().values():
+                        if s.sender and s.transport == "tcp" and s.sender.channels[1] == a:
+                            s.touch()
             elif kind == "req":
                 with self.lock:
                     try:
@@ -516,7 +543,7 @@ class RtspConnection:
         if self.closed:
             return
         self.closed = True
-        for s in list(self.sessions.values()):
+        for s in self.sessions.copy().values():
             if s.transport in ("tcp", None) or not self.server.udp_outlives_tcp:
                 s.end("connection closed")
         self.writer.close()
@@ -542,7 +569,7 @@ class RtspConnection:
         sid = (req.header("session") or "").split(";")[0].strip()
         if sid:
             sess = self.server.sessions.get(sid)
-            if sess:
+            if sess and req.method != "TEARDOWN":
                 sess.touch()  # 5.2.2.2: any request other than TEARDOWN is a keep-alive
         req_tags = [t.strip() for t in (req.header("require") or "").split(",") if t.strip()]
         unsupported = [t for t in req_tags if t not in SUPPORTED_REQUIRE]
@@ -662,6 +689,9 @@ class RtspConnection:
         elif sess.sender:
             sess.sender.stop()
             sess.sender = None
+        if sess.group:
+            sess.group.release(sess)
+            sess.group = None
         self.sessions[sess.id] = sess
         kind = tr["kind"]
         sess.transport = kind
@@ -712,7 +742,8 @@ class RtspConnection:
             sender = sess.group.ensure(src, pt)
         else:
             sender = sess.sender
-            if sender.source is not src:  # encoder restarted between SETUP and PLAY
+            if sender.source is not src:  # the previous encoder expired during SETUP or PAUSE
+                sender.ts_offset = (sender.rtptime_now() - src.ts_at()) & 0xFFFFFFFF
                 sender.source = src
         track = self.base_url(req) + "trackID=1"
         rtp_info = f"url={track};seq={sender.next_seq()};rtptime={sender.rtptime_now()}"
@@ -889,10 +920,10 @@ class RtspServer:
 
     def _reaper(self):
         while not self.stop_evt.wait(5):
-            now = time.time()
-            for s in list(self.sessions.values()):
+            now = time.monotonic()
+            for s in self.sessions.copy().values():
                 limit = s.timeout + 10  # grace period over the advertised timeout
-                if s.transport == "tcp" and s.conn and not s.conn.closed and \
+                if s.state == "PLAYING" and s.transport == "tcp" and s.conn and not s.conn.closed and \
                         not self.strict_tcp_timeout:
                     continue  # the TCP connection itself proves the client is alive
                 last = s.last
@@ -994,7 +1025,9 @@ class RtspServer:
                         a, _, b = params["interleaved"].partition("-")
                         ch = (int(a), int(b) if b else int(a) + 1)
                     except ValueError:
-                        pass
+                        continue
+                if ch[0] == ch[1] or not all(0 <= channel <= 255 for channel in ch):
+                    continue
                 return {"kind": "tcp", "interleaved": ch}
             if "multicast" in params or (mcast_uri and "unicast" not in params):
                 return {"kind": "mcast"}
@@ -1007,6 +1040,8 @@ class RtspServer:
                 a, _, b = cp.partition("-")
                 ports = (int(a), int(b) if b else int(a) + 1)
             except ValueError:
+                continue
+            if ports[0] == ports[1] or not all(1 <= port <= 65535 for port in ports):
                 continue
             return {"kind": "udp", "client_port": ports, "destination": params.get("destination")}
         if mcast_uri and not header:
@@ -1150,5 +1185,5 @@ class RtspServer:
                         "client": s.peer[0] if s.peer else "?", "state": s.state,
                         "packets": s.sender.packets if s.sender else
                         (s.group.sender.packets if s.group and s.group.sender else 0),
-                        "age_s": int(time.time() - s.created), "agent": s.agent})
+                        "age_s": int(time.monotonic() - s.created), "agent": s.agent})
         return out
