@@ -13,6 +13,7 @@ from .auth import Authenticator
 from .discovery import Discovery
 from .model import Camera, User
 from .rtsp import RtspServer
+from .sip import SipManager
 from .soap import serve
 from .source import SourceManager
 from .svc_device import DeviceService
@@ -59,6 +60,7 @@ class App:
         if self.state_dir:
             os.makedirs(self.state_dir, exist_ok=True)
         self.config_path = cfg.get("config_path")
+        self.sip = SipManager(self.state_dir)
         self.lock = threading.RLock()       # serialises camera add/update/remove
         self.logbuf = LogBuffer()
         logging.getLogger().addHandler(self.logbuf)
@@ -139,6 +141,7 @@ class App:
                 log.error("WS-Discovery disabled: cannot bind udp/3702 (%s)", exc)
         if self.cfg.get("agents_enabled", True):
             self.agents.start()
+        self.sip.start()
         threading.Thread(target=self._retry_devices, name="device-retry", daemon=True).start()
         for cam in self.cameras:
             for prof in cam.profiles.values():
@@ -156,6 +159,7 @@ class App:
     def shutdown(self):
         log.info("shutting down")
         self.stop_evt.set()
+        self.sip.close()
         try:
             if self.cfg.get("discovery", True):
                 self.discovery.stop()

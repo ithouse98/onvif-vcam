@@ -1,0 +1,85 @@
+diff --git a/modules/ctrl_tcp/ctrl_tcp.c b/modules/ctrl_tcp/ctrl_tcp.c
+index dfe7419..1859e78 100644
+--- a/modules/ctrl_tcp/ctrl_tcp.c
++++ b/modules/ctrl_tcp/ctrl_tcp.c
+@@ -93,9 +93,11 @@ struct ctrl_st {
+ 	struct tcp_sock *ts;
+ 	struct tcp_conn *tc;
+ 	struct netstring *ns;
++	bool authenticated;
+ };
+ 
+ static struct ctrl_st *ctrl = NULL;  /* allow only one instance */
++static struct pl control_secret;
+ 
+ static int print_handler(const char *p, size_t size, void *arg)
+ {
+@@ -183,13 +185,17 @@ static bool command_handler(struct mbuf *mb, void *arg)
+ 	cmd = odict_string(od, "command");
+ 	prm = odict_string(od, "params");
+ 	tok = odict_string(od, "token");
++	if (!st->authenticated) {
++		if (!tok || pl_strcmp(&control_secret, tok))
++			goto out;
++		st->authenticated = true;
++	}
+ 	if (!cmd) {
+ 		warning("ctrl_tcp: missing json entries\n");
+ 		goto out;
+ 	}
+ 
+-	debug("ctrl_tcp: handle_command:  cmd='%s', params:'%s', token='%s'\n",
+-	      cmd, prm, tok);
++	debug("ctrl_tcp: handle_command: cmd='%s'\n", cmd);
+ 
+ 	re_snprintf(buf, sizeof(buf), "%s%s%s", cmd, prm ? " " : "", prm);
+ 
+@@ -240,9 +246,15 @@ static void tcp_conn_handler(const struct sa *peer, void *arg)
+ 
+ 	(void)peer;
+ 
++	if (st->tc && st->authenticated) {
++		tcp_reject(st->ts);
++		return;
++	}
++
+ 	/* only one connection allowed */
+ 	st->tc = mem_deref(st->tc);
+ 	st->ns = mem_deref(st->ns);
++	st->authenticated = false;
+ 
+ 	(void)tcp_accept(&st->tc, st->ts, NULL, NULL, tcp_close_handler, st);
+ 	(void)netstring_insert(&st->ns, st->tc, 0, command_handler, st);
+@@ -280,7 +292,7 @@ static void event_handler(enum bevent_ev ev, struct bevent *event, void *arg)
+ 		goto out;
+ 	}
+ 
+-	if (st->tc) {
++	if (st->tc && st->authenticated) {
+ 		buf->pos = NETSTRING_HEADER_SIZE;
+ 		err = tcp_send(st->tc, buf);
+ 		if (err) {
+@@ -324,7 +336,7 @@ static void message_handler(struct ua *ua, const struct pl *peer,
+ 	}
+ 
+ 	buf->pos = NETSTRING_HEADER_SIZE;
+-	if (!st->tc)
++	if (!st->tc || !st->authenticated)
+ 		goto out;
+ 
+ 	err = tcp_send(st->tc, buf);
+@@ -385,9 +397,11 @@ static int ctrl_init(void)
+ 	struct sa laddr;
+ 	int err;
+ 
+-	if (conf_get_sa(conf_cur(), "ctrl_tcp_listen", &laddr)) {
+-		sa_set_str(&laddr, "0.0.0.0", CTRL_PORT);
+-	}
++	if (conf_get(conf_cur(), "ctrl_tcp_secret", &control_secret) ||
++	    control_secret.l < 32)
++		return EINVAL;
++	if (conf_get_sa(conf_cur(), "ctrl_tcp_listen", &laddr))
++		return EINVAL;
+ 
+ 	err = ctrl_alloc(&ctrl, &laddr);
+ 	if (err)

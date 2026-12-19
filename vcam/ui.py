@@ -25,6 +25,7 @@ from urllib.parse import urlparse, parse_qs
 
 from . import __version__
 from .model import probe
+from .sip import ROLES
 from .source import snapshot
 from .util import list_ipv4
 
@@ -127,6 +128,8 @@ class Handler(BaseHTTPRequestHandler):
                                           [("Cache-Control", "max-age=86400")])
             if parts == ["api", "state"]:
                 return self._send(200, self.state())
+            if parts == ["api", "sip"]:
+                return self._send(200, self.app.sip.state())
             if parts == ["api", "logs"]:
                 return self._send(200, self.app.logbuf.since(int(q.get("after", 0))))
             if parts == ["api", "videos"]:
@@ -153,6 +156,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         parts, q = self._route()
         try:
+            if len(parts) == 3 and parts[:2] == ["api", "sip"] and parts[2] in ROLES:
+                self.app.sip.save(parts[2], self._sip_json())
+                return self._send(200, {"ok": True})
             if parts == ["api", "videos"]:
                 return self._send(200, self.upload(q.get("name", "")))
             if parts == ["api", "settings"]:
@@ -180,6 +186,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         parts, q = self._route()
         try:
+            if len(parts) == 4 and parts[:3] == ["api", "sip", "phone"]:
+                if parts[3] not in ("call", "answer", "hangup"):
+                    return self._err(404, "not found")
+                self.app.sip.phone_action(parts[3], self._sip_json())
+                return self._send(200, {"ok": True})
             if parts == ["api", "cameras"]:
                 body = self._json()
                 count = max(1, min(256, int(body.pop("count", 1) or 1)))
@@ -231,6 +242,16 @@ class Handler(BaseHTTPRequestHandler):
         self._err(404, "not found")
 
     # ------------------------------------------------------------------ helpers
+    def _sip_json(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if self.headers.get_content_type() != "application/json" or not 1 <= n <= 4096:
+            self.close_connection = True
+            raise ValueError("Expected an application/json SIP request (up to 4096 bytes)")
+        return self._json()
+
     @staticmethod
     def clean(body):
         """Whitelist of camera fields the panel may set (trust boundary)."""

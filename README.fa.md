@@ -78,7 +78,7 @@
 فایل **ONVIF-VCam-نسخه-Portable-win64.zip** را از بخش [Releases](../../releases) دانلود کنید.
 
 ```text
-ONVIF Virtual Camera 1.3.1 - نسخه پرتابل و آفلاین (Windows 64-bit)
+ONVIF Virtual Camera 1.5.0 - نسخه پرتابل و آفلاین (Windows 64-bit)
 ================================================================
 طراحی و توسعه: بهروز کاظمی (Behrouz Kazemi) - VMS Systems Specialist
 IPS-Co.  ·  تلگرام: @B_8241

@@ -33,6 +33,12 @@ pip download -q --only-binary=:all: --platform win_amd64 --python-version 3.12 -
   -d dist/wheels onvif-zeep-async
 for w in dist/wheels/*.whl; do python3 -c "import zipfile,sys;zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$w" "$OUT/runtime/Lib/site-packages"; done
 cp -r vcam tests "$OUT/app/"; cp windows/* "$OUT/"; cp README.md "$OUT/README-EN.md"; cp config.example.json "$OUT/"
+mkdir -p "$OUT/docs"
+cp docs/SIP-Sipelia.fa.md "$OUT/docs/"
+if [ -n "${VCAM_SIP_ENGINE_DIR:-}" ]; then
+  test -f "$VCAM_SIP_ENGINE_DIR/baresip.exe"
+  cp -r "$VCAM_SIP_ENGINE_DIR" "$OUT/sip-engine"
+fi
 find "$OUT" -name __pycache__ -prune -exec rm -rf {} +
 ffmpeg -v error -y -f lavfi -i "testsrc2=size=1920x1080:rate=25" -t 60 \
   -vf "drawtext=text='ONVIF-VCam sample  %{pts\:hms}':fontsize=64:fontcolor=white:x=40:y=40:box=1:boxcolor=black@0.6" \

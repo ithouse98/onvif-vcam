@@ -1,4 +1,4 @@
-﻿ONVIF Virtual Camera 1.4.2 - نسخه پرتابل و آفلاین (Windows 64-bit)
+﻿ONVIF Virtual Camera 1.5.0 - نسخه پرتابل و آفلاین (Windows 64-bit)
 ================================================================
 طراحی و توسعه: بهروز کاظمی (Behrouz Kazemi) - VMS Systems Specialist
 IPS-Co.  ·  تلگرام: @B_8241
@@ -10,9 +10,12 @@ IPS-Co.  ·  تلگرام: @B_8241
 صفحه نمایش یک کامپیوتر دیگر با ایجنت (agent://)، وب‌کم / دوربین USB (webcam://) یا آدرس RTSP باشد.
 به نصب و اینترنت نیاز ندارد.
 
+راهنمای اسپیکر و تلفن SIP برای Genetec Sipelia: docs/SIP-Sipelia.fa.md
+
 فایل‌ها
 -------
   START.bat            اجرا در پس‌زمینه (بدون پنجره کنسول) و باز شدن پنل مدیریت
+  SIP-PHONE.bat        باز کردن تب تلفن و اسپیکر SIP در پنل برنامهٔ در حال اجرا
   STOP.bat             خاموش کردن (یا دکمه ⏻ در پنل)
   START-DEBUG.bat      اجرا با پنجره کنسول و لاگ کامل، برای عیب‌یابی
   SERVICE-INSTALL.bat  نصب به‌عنوان سرویس ویندوز + آیکون کنار ساعت (Run as administrator)

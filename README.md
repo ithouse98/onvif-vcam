@@ -7,7 +7,7 @@
 Virtual ONVIF Profile S / T camera with WS-Discovery, RTSP streaming, events and a web control panel. Fully offline and portable.</p>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-1.3.1-0f6fb3">
+  <img alt="version" src="https://img.shields.io/badge/version-1.5.0-0f6fb3">
   <img alt="ONVIF" src="https://img.shields.io/badge/ONVIF-Profile%20S%20%2F%20T-38bdf8">
   <img alt="platform" src="https://img.shields.io/badge/Windows%20x64-portable%20%26%20offline-2fbf71">
   <img alt="GStreamer" src="https://img.shields.io/badge/engine-GStreamer-e8202a">
@@ -98,6 +98,15 @@ resolution, snapshot time), 6 colour themes
 | ![editor](docs/images/editor.jpg) | ![clone](docs/images/clone.jpg) |
 
 ## Download & run (Windows)
+
+The Windows x64 SIP edition includes a virtual speaker and a softphone in the panel's
+**SIP audio** tab. Both register directly to Genetec Sipelia with distinct extensions.
+Use `SIP-PHONE.bat` to open that tab on the PC running VCam. See the
+[Persian SIP setup guide](docs/SIP-Sipelia.fa.md) for setup, test steps and audio requirements.
+
+To rebuild the SIP engine on Windows, run `scripts/build_sip_engine.ps1` with Baresip
+and libre checkouts at tag `v4.13.0` and an x64 LLVM-MinGW, Ninja and CMake toolchain.
+Pass its output folder as `VCAM_SIP_ENGINE_DIR` when running `scripts/build_portable.sh`.
 
 ### Setup program (recommended)
 

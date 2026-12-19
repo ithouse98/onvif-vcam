@@ -125,6 +125,9 @@ html[dir=rtl] .prof td{padding:5px 0 5px 6px}
 .console{margin-top:28px;background:var(--surface);border:1px solid var(--line);border-radius:var(--r)}
 .tabs{display:flex;gap:2px;border-bottom:1px solid var(--line);padding:0 8px;overflow-x:auto}
 .tab{padding:10px 14px;cursor:pointer;color:var(--muted);border-bottom:2px solid transparent;margin-bottom:-1px;white-space:nowrap}
+button.tab{background:none;border:0;border-bottom:2px solid transparent;font:inherit}
+#sipProfiles{grid-template-columns:repeat(2,minmax(0,1fr))}
+@media (max-width:760px){#sipProfiles{grid-template-columns:1fr}}
 .tab:hover{color:var(--text)}
 .tab.on{color:var(--text);border-bottom-color:var(--accent)}
 .tp{padding:12px 14px;overflow-x:auto}
@@ -228,11 +231,17 @@ footer{margin-top:32px;border-top:1px solid var(--line)}
       <div class="tab on" data-t="sess" onclick="tab(this)" data-en="Connections">اتصال‌ها</div>
       <div class="tab" data-t="enc" onclick="tab(this)" data-en="Encoders">انکودرها</div>
       <div class="tab" data-t="agents" onclick="tab(this)"><span data-en="Agents">ایجنت‌ها</span> <span id="agCount"></span></div>
+      <button type="button" class="tab" data-t="sip" onclick="tab(this)" data-en="SIP audio">صدای SIP</button>
       <div class="tab" data-t="log" onclick="tab(this)" data-en="Log">لاگ</div>
     </div>
     <div class="tp" id="tp-sess"></div>
     <div class="tp" id="tp-enc" hidden></div>
     <div class="tp" id="tp-agents" hidden></div>
+    <div class="tp" id="tp-sip" hidden>
+      <p class="hint" data-en="Register each profile on Sipelia with its own extension. Audio uses the microphone and speaker of the Windows PC running VCam.">برای هر حساب یک داخلی جدا در Sipelia تنظیم کنید. صدا از میکروفون و خروجی همان کامپیوتر ویندوزی استفاده می‌کند که VCam روی آن اجرا شده است.</p>
+      <p id="sipNotice" class="hint" role="status"></p>
+      <div class="edgrid" id="sipProfiles"></div>
+    </div>
     <div class="tp" id="tp-log" hidden>
       <div class="row" style="margin-bottom:8px">
         <label class="inl"><input type="checkbox" id="logWarn"> <span data-en="Warnings and errors only">فقط هشدار و خطا</span></label>
@@ -772,8 +781,104 @@ async function saveSettings(){
 }
 
 /* ---------------------------------------------------------------- loops */
+const sipLabels = {
+  disabled: ['غیرفعال', 'Disabled'], engine_missing: ['موتور SIP پیدا نشد', 'SIP engine missing'],
+  starting: ['در حال اجرا', 'Starting'], registering: ['در حال رجیستر', 'Registering'],
+  registered: ['رجیستر شد', 'Registered'], failed: ['رجیستری ناموفق', 'Registration failed'],
+  error: ['خطای موتور', 'Engine error'], idle: ['آماده', 'Idle'], dialing: ['در حال تماس', 'Dialing'],
+  incoming: ['تماس ورودی', 'Incoming call'], connected: ['در تماس', 'Connected'],
+  CALL_INCOMING: ['تماس ورودی', 'Incoming call'], CALL_OUTGOING: ['تماس خروجی', 'Outgoing call'],
+  CALL_ESTABLISHED: ['تماس برقرار شد', 'Call connected'], CALL_CLOSED: ['تماس پایان یافت', 'Call ended'],
+  command_failed: ['عملیات ناموفق', 'Command failed'], engine_error: ['خطای موتور', 'Engine error']
+};
+function sipLabel(key){ return sipLabels[key] ? T(...sipLabels[key]) : key; }
+
+function initSip(){
+  const wrap = $('#sipProfiles');
+  if (wrap.children.length) return;
+  wrap.innerHTML = ['speaker','phone'].map(role => `
+    <fieldset id="sip-${role}">
+      <legend>${role === 'speaker' ? T('اسپیکر مجازی','Virtual speaker') : T('تلفن SIP','SIP phone')}</legend>
+      <form class="f" onsubmit="saveSip(event, '${role}')">
+        <label><span>${T('آدرس Sipelia Server','Sipelia Server address')}</span><input class="ltr" name="host" placeholder="192.168.1.10" maxlength="253"></label>
+        <label><span>${T('پورت UDP','UDP port')}</span><input class="ltr" name="port" type="number" value="5060" min="1" max="65535" required></label>
+        <label><span>${T('داخلی SIP','SIP extension')}</span><input class="ltr" name="extension" inputmode="numeric" pattern="[0-9]{1,20}"></label>
+        <label><span>${T('رمز داخلی','Extension password')}</span><input class="ltr" name="password" type="password" maxlength="128" autocomplete="new-password" placeholder="${T('خالی = حفظ رمز قبلی','Blank keeps saved password')}"></label>
+        <label><span>${T('کدک ترجیحی','Preferred codec')}</span><select name="codec"><option>PCMA</option><option>PCMU</option></select></label>
+        ${role === 'speaker' ? `<label><span>${T('حالت','Mode')}</span><select name="mode"><option value="paging">Paging</option><option value="echo">Echo</option></select></label>` : ''}
+        <label class="inl"><input name="enabled" type="checkbox"> ${T('فعال','Enabled')}</label>
+        <button class="btn pri" type="submit" disabled>${T('ذخیره و اتصال','Save and connect')}</button>
+      </form>
+      <p class="row" data-status aria-live="polite"></p>
+      ${role === 'phone' ? `<form class="row" onsubmit="sipAction(event, 'call')">
+        <input class="ltr" name="number" inputmode="tel" maxlength="32" required aria-label="${T('شماره مقصد','Destination extension')}" placeholder="${T('داخلی مقصد','Destination extension')}">
+        <button class="btn pri" data-action="call" disabled>${T('تماس','Call')}</button>
+        <button class="btn" type="button" data-action="answer" onclick="sipAction(event, 'answer')" disabled>${T('پاسخ','Answer')}</button>
+        <button class="btn dan" type="button" data-action="hangup" onclick="sipAction(event, 'hangup')" disabled>${T('قطع','Hang up')}</button>
+      </form>` : ''}
+      <details><summary>${T('رویدادهای SIP','SIP events')}</summary><ul data-events></ul></details>
+    </fieldset>`).join('');
+}
+
+let sipPending = false, sipLoaded = false;
+async function pollSip(){
+  if ($('#tp-sip').hidden || sipPending) return;
+  sipPending = true;
+  try {
+    const status = await api('GET', '/api/sip');
+    $('#sipNotice').textContent = status.error || (status.engine ? '' :
+      T('موتور SIP در این بسته پیدا نشد.','The SIP engine is missing from this build.'));
+    for (const [role, p] of Object.entries(status.profiles)){
+      const section = $('#sip-'+role), form = section.querySelector('form');
+      if (!sipLoaded){
+        for (const [k, value] of Object.entries(p.config)){
+          const field = form.elements.namedItem(k);
+          if (field) field.type === 'checkbox' ? field.checked = value : field.value = value;
+        }
+        form.querySelector('button').disabled = false;
+      }
+      section.querySelector('[data-status]').textContent =
+        [sipLabel(p.registration), sipLabel(p.call), p.peer].filter(Boolean).join(' · ');
+      section.querySelector('[data-events]').innerHTML = p.events.map(e =>
+        `<li><bdi>${new Date(e.time*1000).toLocaleTimeString()}</bdi> · ${esc(sipLabel(e.event))} ${esc(e.detail)}</li>`).join('');
+      if (role === 'phone'){
+        section.querySelector('[data-action=call]').disabled = p.registration !== 'registered' || p.call !== 'idle';
+        section.querySelector('[data-action=answer]').disabled = p.call !== 'incoming';
+        section.querySelector('[data-action=hangup]').disabled = p.call === 'idle';
+      }
+    }
+    sipLoaded = true;
+  } catch (e){ $('#sipNotice').textContent = e.message; }
+  finally { sipPending = false; }
+}
+
+async function saveSip(event, role){
+  event.preventDefault();
+  const form = event.target, values = Object.fromEntries(new FormData(form));
+  values.port = Number(values.port);
+  values.enabled = form.elements.namedItem('enabled').checked;
+  const button = form.querySelector('button');
+  button.disabled = true;
+  try {
+    await api('PUT', '/api/sip/'+role, values);
+    form.elements.namedItem('password').value = '';
+    toast(T('تنظیمات SIP ذخیره شد','SIP settings saved'));
+    pollSip();
+  } catch (e){ toast(e.message, 1); }
+  finally { button.disabled = false; }
+}
+
+async function sipAction(event, action){
+  event.preventDefault();
+  const number = $('#sip-phone input[name=number]').value.trim();
+  try { await api('POST', '/api/sip/phone/'+action, action === 'call' ? {number} : {}); pollSip(); }
+  catch (e){ toast(e.message, 1); }
+}
+
 function tab(el){ document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('on',t===el));
-  document.querySelectorAll('.tp').forEach(p=>p.hidden = p.id !== 'tp-'+el.dataset.t); }
+  document.querySelectorAll('.tp').forEach(p=>p.hidden = p.id !== 'tp-'+el.dataset.t);
+  if (el.dataset.t === 'sip'){ initSip(); pollSip(); }
+}
 async function poll(){ try{ S = await api('GET','/api/state'); render(); }catch(e){ $('#stats').innerHTML = `<span style="color:var(--bad)">${T('اتصال به سرور قطع است…','Lost the connection to the server…')}</span>` } }
 async function pollLog(){
   try{ const lines = await api('GET','/api/logs?after='+logSeq); if(!lines.length) return;
@@ -812,8 +917,12 @@ async function shutdown(){
   document.body.insertAdjacentHTML('beforeend',`<div id="off">${T('سرور خاموش شد. برای اجرای دوباره START.bat را بزنید.','The server is shut down. Run START.bat to start it again.')}</div>`);
 }
 applyLang(); setTheme(store('vcam-theme') || 'dc'); toggleLive(live);
+if (location.hash === '#sip') {
+  tab($('.tab[data-t=sip]'));
+  $('#tp-sip').scrollIntoView();
+}
 poll(); pollLog();
-setInterval(poll, 2000); setInterval(pollLog, 2000); setInterval(()=>refreshThumbs(false), 2500);
+setInterval(poll, 2000); setInterval(pollLog, 2000); setInterval(pollSip, 1000); setInterval(()=>refreshThumbs(false), 2500);
 </script>
 </body>
 </html>
