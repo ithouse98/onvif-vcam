@@ -1,7 +1,8 @@
 name: Release
 on:
   push:
-    tags: ["v*"]
+    # 1.5.1 ships a Windows-tested portable bundle with the native SIP engine.
+    tags: ["v*", "!v1.5.1"]
   workflow_dispatch:
 permissions:
   contents: write
@@ -20,6 +21,10 @@ jobs:
         run: |
           TAG=${GITHUB_REF_NAME}
           [[ "$TAG" == v* ]] || TAG=v$(python3 -c "import vcam;print(vcam.__version__)")
+          if [[ "$TAG" == v1.5.1 ]]; then
+            echo "v1.5.1 uses the tested Windows bundle uploaded with its SIP engine."
+            exit 0
+          fi
           gh release view "$TAG" >/dev/null 2>&1 || \
             gh release create "$TAG" --title "ONVIF VCam ${TAG#v}" -F .github/release-notes.md
           gh release upload "$TAG" dist/ONVIF-VCam-Setup-*.exe dist/*-Portable-win64.zip dist/ONVIF-VCam-Agent-Setup-*.exe --clobber
